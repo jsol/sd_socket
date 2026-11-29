@@ -1,7 +1,9 @@
 package sdsocket
 
 import (
+	"context"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -183,5 +185,183 @@ func TestNotify(t *testing.T) {
 	}
 	if got := read(); got != "STOPPING=1" {
 		t.Fatalf("got %q", got)
+	}
+}
+
+// fakeNotifySocket points NOTIFY_SOCKET at a unixgram socket and returns a
+// function reading the next message from it.
+func fakeNotifySocket(t *testing.T) func() string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "notify")
+	conn, err := net.ListenUnixgram("unixgram", &net.UnixAddr{Name: path, Net: "unixgram"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	t.Setenv("NOTIFY_SOCKET", path)
+	notifyMu.Lock()
+	readySent = false
+	notifyMu.Unlock()
+	return func() string {
+		t.Helper()
+		buf := make([]byte, 256)
+		conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		n, err := conn.Read(buf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(buf[:n])
+	}
+}
+
+func expectNotify(t *testing.T, read func() string, want string) {
+	t.Helper()
+	if got := read(); got != want {
+		t.Fatalf("notify: got %q, want %q", got, want)
+	}
+}
+
+// kill sends sig to the test process. Only call it while Serve has its
+// handlers installed (i.e. after READY=1 was received), or the test binary dies.
+func kill(t *testing.T, sig syscall.Signal) {
+	t.Helper()
+	if err := syscall.Kill(os.Getpid(), sig); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func startServe(srv Server, l net.Listener, timeout time.Duration) <-chan error {
+	done := make(chan error, 1)
+	go func() { done <- Serve(srv, l, timeout) }()
+	return done
+}
+
+func waitServe(t *testing.T, done <-chan error) error {
+	t.Helper()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(10 * time.Second):
+		t.Fatal("Serve did not return")
+		return nil
+	}
+}
+
+func TestServeCleanShutdown(t *testing.T) {
+	clearEnv(t)
+	read := fakeNotifySocket(t)
+	l, addr := tcpListener(t)
+
+	started := make(chan struct{})
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		time.Sleep(300 * time.Millisecond)
+		w.Write([]byte("done"))
+	})}
+	done := startServe(srv, l, 5*time.Second)
+	expectNotify(t, read, "READY=1")
+
+	type resp struct {
+		body string
+		err  error
+	}
+	respc := make(chan resp, 1)
+	go func() {
+		r, err := http.Get("http://" + addr)
+		if err != nil {
+			respc <- resp{err: err}
+			return
+		}
+		defer r.Body.Close()
+		b, err := io.ReadAll(r.Body)
+		respc <- resp{string(b), err}
+	}()
+	<-started
+	kill(t, syscall.SIGTERM)
+	expectNotify(t, read, "STOPPING=1")
+
+	if err := waitServe(t, done); err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+	r := <-respc
+	if r.err != nil || r.body != "done" {
+		t.Fatalf("in-flight request: body %q, err %v", r.body, r.err)
+	}
+}
+
+func TestServeTimeout(t *testing.T) {
+	clearEnv(t)
+	read := fakeNotifySocket(t)
+	l, addr := tcpListener(t)
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	defer close(release)
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-release
+	})}
+	done := startServe(srv, l, 100*time.Millisecond)
+	expectNotify(t, read, "READY=1")
+	go func() {
+		if r, err := http.Get("http://" + addr); err == nil {
+			r.Body.Close()
+		}
+	}()
+	<-started
+	kill(t, syscall.SIGTERM)
+	expectNotify(t, read, "STOPPING=1")
+
+	if err := waitServe(t, done); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Serve: got %v, want deadline exceeded", err)
+	}
+}
+
+func TestServeForced(t *testing.T) {
+	clearEnv(t)
+	read := fakeNotifySocket(t)
+	l, addr := tcpListener(t)
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	defer close(release)
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-release
+	})}
+	done := startServe(srv, l, time.Minute)
+	expectNotify(t, read, "READY=1")
+	go func() {
+		if r, err := http.Get("http://" + addr); err == nil {
+			r.Body.Close()
+		}
+	}()
+	<-started
+	kill(t, syscall.SIGTERM)
+	expectNotify(t, read, "STOPPING=1")
+	kill(t, syscall.SIGINT)
+
+	if err := waitServe(t, done); !errors.Is(err, ErrForcedShutdown) {
+		t.Fatalf("Serve: got %v, want ErrForcedShutdown", err)
+	}
+}
+
+type failingServer struct{ err error }
+
+func (f failingServer) Serve(net.Listener) error       { return f.err }
+func (f failingServer) Shutdown(context.Context) error { return nil }
+
+func TestServeError(t *testing.T) {
+	clearEnv(t)
+	read := fakeNotifySocket(t)
+	boom := errors.New("boom")
+	if err := Serve(failingServer{boom}, nil, time.Second); !errors.Is(err, boom) {
+		t.Fatalf("Serve: got %v, want boom", err)
+	}
+	expectNotify(t, read, "READY=1")
+	expectNotify(t, read, "STOPPING=1")
+
+	if err := Serve(failingServer{http.ErrServerClosed}, nil, time.Second); err != nil {
+		t.Fatalf("Serve with ErrServerClosed: got %v, want nil", err)
 	}
 }

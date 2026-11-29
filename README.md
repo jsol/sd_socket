@@ -11,9 +11,12 @@ l, err := sdsocket.Listener() // fd 3 from systemd, else LISTEN_PORT
 if err != nil {
 	log.Fatal(err)
 }
-sdsocket.Ready()
-defer sdsocket.NotReady()
-log.Fatal(http.Serve(l, mux))
+srv := &http.Server{Handler: mux}
+// Ready() on start; on SIGTERM/SIGINT: NotReady(), then drain for up to 10s.
+if err := sdsocket.Serve(srv, l, 10*time.Second); err != nil {
+	log.Print(err)
+}
+db.Close() // in-flight requests are done here
 ```
 
 ```ini
@@ -71,3 +74,21 @@ listener.
 - `Notify(state)` sends any raw sd_notify string.
 
 All are no-ops when `NOTIFY_SOCKET` is unset. Use `Type=notify` in the service unit.
+
+## Graceful shutdown
+
+`Serve(srv, l, timeout)` runs any `Server` (`Serve(net.Listener)` +
+`Shutdown(context.Context)`, e.g. `*http.Server`) and:
+
+1. installs SIGTERM/SIGINT handlers, starts serving and calls `Ready()`;
+2. on the first signal calls `NotReady()` and `srv.Shutdown` with a `timeout`
+   deadline, returning `nil` once in-flight requests finish (or the
+   `Shutdown` error, e.g. `context.DeadlineExceeded`, on timeout);
+3. on a second signal during the drain returns `ErrForcedShutdown` at once.
+
+If the server fails before any signal, `NotReady()` is called and the error
+is returned (`http.ErrServerClosed` gives `nil`). `Serve` never calls
+`os.Exit`, and default signal handling is restored before it returns, so you
+can close databases and other resources afterwards.
+
+Manual `Ready()`/`NotReady()` still works if you manage the lifecycle yourself.
